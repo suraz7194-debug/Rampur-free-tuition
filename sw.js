@@ -11,7 +11,7 @@
    on stale cached JS/CSS.
    ========================================================= */
 
-const CACHE_NAME = "rampur-free-tuition-v35";
+const CACHE_NAME = "rampur-free-tuition-v36";
 
 const APP_SHELL = [
     "./",
@@ -20,8 +20,10 @@ const APP_SHELL = [
     "./style.css",
     "./script.js",
     "./offline-core.js",
+    "./absence-streak.js",
     "./icons/icon-192.png",
-    "./icons/icon-512.png"
+    "./icons/icon-512.png",
+    "./icons/badge-96.png"
 ];
 
 // External dependencies the app cannot run without. Cached on a
@@ -183,7 +185,7 @@ self.addEventListener("push", event => {
     const options = {
         body: payload.body || "",
         icon: payload.icon || "./icons/icon-192.png",
-        badge: payload.badge || "./icons/icon-192.png",
+        badge: payload.badge || "./icons/badge-96.png",
         data: payload.data || {}
     };
 
