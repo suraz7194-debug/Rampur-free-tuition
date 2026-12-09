@@ -549,6 +549,10 @@ async function adminLogout() {
     cancelScheduledSync();
     closeSyncPanel();
 
+    // Stage 10: the saved/in-memory absence alert list belongs to the signed-in user.
+    // (memory is cleared synchronously; the saved copy's delete is waited for below, at most 2 s)
+    const absenceLogoutClear = (typeof clearAbsenceAlertsOnLogout === "function") ? clearAbsenceAlertsOnLogout() : null;
+
     // Best-effort, non-blocking - see doc comment on the function itself.
     deactivateCurrentDeviceSubscriptionOnLogout(currentUserId);
 
@@ -577,6 +581,9 @@ async function adminLogout() {
 
     const loginScreen = document.getElementById("loginScreen");
     if (loginScreen) loginScreen.style.display = "flex";
+
+    // Stage 10: bounded (2 s) wait for the saved alert copy's delete. Account isolation never depends on it.
+    if (typeof absenceWaitForLogoutClear === "function") await absenceWaitForLogoutClear(absenceLogoutClear);
 }
 
 /* =====================================================
@@ -960,6 +967,10 @@ async function reconcileOrphanGroups() {
 ===================================================== */
 
 async function loadAllFromLocal() {
+    // Stage 10 (F1): read the attendance-pull stamp BEFORE the attendance rows, so any stamp seen here was
+    // written after its pull had stored the attendance and the rows read below include that pull. Bounded
+    // (never hangs loading) and never throws; unreadable = null = freshness unproven.
+    const absenceStampAtLoad = (typeof absenceReadAttendancePullStamp === "function") ? await absenceReadAttendancePullStamp() : null;
     const [studentRows, feeRows, examRows, groupRows, attendanceRows, resultRows, financeRows, eventRows] = await Promise.all([
         RFT.getAll("students"),
         RFT.getAll("fees"),
@@ -987,6 +998,8 @@ async function loadAllFromLocal() {
 
     rebuildGroupsCache(groupRows);
     rebuildAttendanceCache(attendanceRows);
+    // Stage 10 (F1): remember which attendance pull these rows were loaded after.
+    if (typeof absenceNoteAttendanceLoaded === "function") absenceNoteAttendanceLoaded(absenceStampAtLoad);
     rebuildResultsCache(resultRows);
 }
 
@@ -1080,6 +1093,10 @@ async function pullAllFromSupabase() {
     for (const table of RFT.TABLES) {
         let data, error;
 
+        // Stage 10 (F1): when did THIS attendance snapshot START? (monotonic stamp, taken before the request;
+        // recorded below only after the attendance rows are stored). Additive: changes nothing else here.
+        const absenceAttendanceStamp = (table === "attendance" && typeof absenceMakeStamp === "function") ? absenceMakeStamp() : null;
+
         try {
             const res = await RFT.withAbortableTimeout(
                 supabaseClient.from(table).select("*"),
@@ -1123,6 +1140,10 @@ async function pullAllFromSupabase() {
         }
 
         await RFT.putMany(table, rowsToStore);
+
+        if (absenceAttendanceStamp && typeof absenceRecordAttendancePull === "function") {
+            await absenceRecordAttendancePull(absenceAttendanceStamp);   // never throws
+        }
     }
 
     if (allOk) {
@@ -3265,6 +3286,7 @@ async function toggleAttendance(studentId, date) {
     renderAttendance();
     renderMonthlyAttendance();
     renderDashboard();
+    if (typeof refreshAbsenceAlertsView === "function") refreshAbsenceAlertsView();   // Stage 10: alerts follow the local edit at once (display only)
 }
 
 
@@ -6532,7 +6554,8 @@ function renderAll(){
 
     renderBackupSummary();
 
-    
+    // Stage 10: keep the Absence Alerts list in step with local data (display only).
+    if (typeof refreshAbsenceAlertsView === "function") refreshAbsenceAlertsView();
 
 }
 
@@ -6820,7 +6843,6 @@ window.addEventListener("load", function(){
 ===================================================== */
 
 let absenceAlerts = [];
-let absenceAlertsLoading = false;
 let absenceAlertsLoadError = null;
 let absenceAlertsFilter = "open";           // 'open' | 'pending' | 'not_informed' | 'resolved'
 let absenceAlertsHistoryVisible = false;
@@ -6831,6 +6853,7 @@ function absenceAlertStatusLabel(status) {
     if (status === "informed") return "Informed";
     if (status === "not_informed") return "Not Informed";
     if (status === "resolved") return "Resolved";
+    if (status === "local") return "New (calculated on this phone)";
     return status ? String(status) : "Unknown";
 }
 
@@ -6844,13 +6867,13 @@ function lookupStudentName(studentId, studentList) {
 
 function filterAbsenceAlerts(alerts, filter) {
     const list = Array.isArray(alerts) ? alerts : [];
-    if (filter === "pending") return list.filter(a => a && a.status === "pending");
+    if (filter === "pending") return list.filter(a => a && (a.status === "pending" || a.status === "local"));
     if (filter === "not_informed") return list.filter(a => a && a.status === "not_informed");
     if (filter === "resolved") return list.filter(a => a && a.status === "resolved");
     // 'open' = not yet resolved (matches the engine/sender's OPEN_STATUSES),
     // so an already-informed alert stays visible instead of vanishing until
     // the engine eventually resolves it.
-    return list.filter(a => a && (a.status === "pending" || a.status === "informed" || a.status === "not_informed"));
+    return list.filter(a => a && (a.status === "pending" || a.status === "informed" || a.status === "not_informed" || a.status === "local"));
 }
 
 function absenceAlertConfirmedLine(alert) {
@@ -6873,7 +6896,10 @@ function buildAbsenceAlertCardHTML(alert, studentName, isHistory) {
     const isOpen = !isHistory && (alert.status === "pending" || alert.status === "not_informed");
 
     const followUpNote = alert.status === "not_informed"
-        ? '<p class="small">Remains eligible for future follow-up.</p>' : "";
+        ? '<p class="small">Remains eligible for future follow-up.</p>'
+        : (alert.status === "local"
+            ? '<p class="small">Calculated from attendance saved on this phone. Server confirmation and responses become available once online and synced.</p>'
+            : "");
 
     const actions = isOpen
         ? '<button class="btn" onclick="respondToAbsenceAlert(\'' + escapeHTML(alert.id) + '\',\'informed\')">✅ Informed</button> ' +
@@ -6892,28 +6918,518 @@ function buildAbsenceAlertCardHTML(alert, studentName, isHistory) {
         "</div>";
 }
 
-async function loadAbsenceAlerts() {
-    if (absenceAlertsLoading) return;
-    absenceAlertsLoading = true;
-    absenceAlertsLoadError = null;
-    renderAbsenceAlerts();
+/* ---- Stage 10: offline absence alerts -------------------------------------
+   The server engine (Stage 7A/7B) stays the source of alert status. These
+   helpers only add a local view on top of it:
+   - the last successfully loaded server list is kept in the EXISTING IndexedDB
+     "meta" key/value store (no new store, no schema change), so it survives a
+     restart while offline;
+   - alerts are also calculated from the student/attendance data already in
+     the local database with the SAME helper the server uses
+     (absence-streak.js, threshold 7, consecutive RECORDED sessions, a recorded
+     "present" resets, no record = no session, one session per student/date).
+   Nothing here writes attendance, the outbox or any server table. */
+const ABSENCE_ALERTS_CACHE_KEY = "absenceAlertsCache";
+const ABSENCE_ALERTS_CACHE_MAX = 500;
+const ABSENCE_PULL_STAMP_KEY = "attendanceSyncedFrom";   // new RECORD in the existing "meta" store - no schema change
+const ABSENCE_READ_TIMEOUT_MS = 5000;       // every IndexedDB read in the alert path
+const ABSENCE_RERUN_MIN_GAP_MS = 1000;      // minimum spacing before a coalesced rerun
+const ABSENCE_NETWORK_TIMEOUT_MS = 15000;   // unchanged: abort the request after 15 s ...
+const ABSENCE_NETWORK_BUFFER_MS = 3000;     // ... and stop waiting 3 s later (same as RFT.withAbortableTimeout)
 
+/* ---- Freshness: "is the attendance on this phone newer than the alert list?" ----
+   Decided WITHOUT comparing the phone's clock to the server's clock (they can differ
+   by any amount) and without wall-clock comparisons at all:
+   - the alert list reflects the server at some instant <= the moment it ARRIVED;
+   - an attendance pull reflects the server at some instant >= the moment its request STARTED;
+   so if that pull started strictly AFTER the list arrived, the pulled attendance includes
+   everything the list saw. Both moments are stamped with performance.now() (monotonic, immune
+   to clock changes) plus this page load's unique id. Monotonic values are only comparable
+   inside one page load, so a stamp from another page load (or another tab) is NEVER proof;
+   a missing/invalid stamp is not proof either. "Unproven" = the server rows are shown exactly
+   as the server sent them (see mergeAbsenceAlerts). */
+const ABSENCE_PAGE_SESSION_ID = "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+
+function absenceMonotonicNow() {
     try {
-        const { data, error } = await supabaseClient
-            .from("absence_alerts")
-            .select("id,student_id,absence_start_date,last_absent_date,absent_count,status,notification_count,last_notified_at,confirmed_by,confirmed_at,created_at,updated_at")
-            .order("updated_at", { ascending: false });
-        if (error) throw error;
-        absenceAlerts = Array.isArray(data) ? data : [];
-    } catch (err) {
-        console.warn("Could not load absence alerts:", err);
-        absenceAlertsLoadError = navigator.onLine
-            ? "Could not load absence alerts."
-            : "Offline — showing the last loaded absence alerts, if any.";
-    } finally {
-        absenceAlertsLoading = false;
-        renderAbsenceAlerts();
+        if (typeof performance !== "undefined" && performance && typeof performance.now === "function") {
+            const v = performance.now();
+            if (typeof v === "number" && isFinite(v) && v >= 0) return v;
+        }
+    } catch (_) { /* fall through: no monotonic clock = no proof */ }
+    return null;
+}
+
+/* {t: wall clock (display only), m: monotonic ms, s: page-load id}, or null without a monotonic clock. */
+function absenceMakeStamp() {
+    const m = absenceMonotonicNow();
+    return m === null ? null : { t: Date.now(), m, s: ABSENCE_PAGE_SESSION_ID };
+}
+
+function absenceStampShapeOk(x) {
+    return !!x && typeof x === "object" && typeof x.s === "string" && typeof x.m === "number" && isFinite(x.m) && x.m >= 0;
+}
+
+/* Usable as proof only if it was made by THIS page load and is not "in the future". */
+function absenceStampUsable(x) {
+    const now = absenceMonotonicNow();
+    return absenceStampShapeOk(x) && x.s === ABSENCE_PAGE_SESSION_ID && now !== null && x.m <= now;
+}
+
+/* STRICTLY later: an equal reading could still be the other order at coarse clock resolution. */
+function absenceStampStrictlyAfter(a, b) {
+    return absenceStampUsable(a) && absenceStampUsable(b) && a.m > b.m;
+}
+
+/* ---- Request lifecycle state ----
+   epoch      bumped by every reset (logout, account change). Everything started under an older
+              epoch is dead: it may finish, but it can change nothing.
+   run        the ONE active load (identity-compared, never "cleared by whoever finishes").
+   version    bumped when the shown list is replaced; a read started under an older version
+              may not apply its result.
+   Every continuation after an await re-checks the run (identity + epoch + account) and, for
+   reads, the attempt token. */
+let absenceAlertsServerAt = null;        // ms epoch (display only): a server list arrived in THIS page load
+let absenceAlertsCachedAt = null;        // ms epoch the shown list was REQUESTED (display only)
+let absenceAlertsReceivedStamp = null;   // stamp taken when the shown list ARRIVED
+let absenceAttendancePullStamp = null;   // stamp of the attendance pull that the in-memory attendance was loaded after
+let absenceAlertsOwnerId = null;         // user id the in-memory/cached list belongs to
+let absencePendingStudentIds = new Set();// students with unsynced local attendance edits
+let absenceAlertsEpoch = 0;
+let absenceAlertsActiveUser;             // undefined = no alert state yet; otherwise the user the state belongs to
+let absenceAlertsRun = null;
+let absenceAlertsRunSeq = 0;
+let absenceAlertsVersion = 0;
+let absenceAlertsCacheLoadedEpoch = -1;
+let absenceAlertsCacheAttemptSeq = 0;
+let absenceAlertsRefreshSeq = 0;
+let absenceAlertsLastRequestEnd = null;
+
+function absenceNewCtx() { return { epoch: absenceAlertsEpoch, userId: currentUserId || null }; }
+
+/* Same epoch and the same signed-in account (or still none). */
+function absenceCtxValid(ctx) {
+    return !!ctx && ctx.epoch === absenceAlertsEpoch && (currentUserId || null) === ctx.userId;
+}
+
+function absenceRunIsCurrent(run) {
+    return !!run && !run.cancelled && absenceAlertsRun === run && absenceCtxValid(run.ctx);
+}
+
+/* Derived, never stored: an old request can therefore never "clear" a newer request's loading state. */
+function absenceAlertsIsLoading() {
+    return absenceAlertsRun !== null && !absenceAlertsRun.cancelled && absenceCtxValid(absenceAlertsRun.ctx);
+}
+
+/* Forget everything about the shown alert list (memory only) and kill any request in flight.
+   The in-flight request is aborted where the browser/client supports it; the epoch bump makes
+   its late result harmless either way. */
+function resetAbsenceAlertsState() {
+    absenceAlertsEpoch++;
+    const run = absenceAlertsRun;
+    absenceAlertsRun = null;
+    if (run) {
+        run.cancelled = true;
+        if (typeof run.abort === "function") { try { run.abort(); } catch (_) { /* best effort */ } }
     }
+    absenceAlerts = [];
+    absenceAlertsServerAt = null;
+    absenceAlertsCachedAt = null;
+    absenceAlertsReceivedStamp = null;
+    absenceAlertsOwnerId = null;
+    absenceAlertsLoadError = null;
+    absencePendingStudentIds = new Set();
+    absenceAlertsVersion++;
+    absenceAlertsCacheLoadedEpoch = -1;
+    absenceAlertsLastRequestEnd = null;
+    absenceAlertsActiveUser = undefined;
+    // absenceAttendancePullStamp is deliberately kept: it describes the attendance held in memory
+    // (device data, not account data) and is replaced by loadAllFromLocal().
+}
+
+/* A list that belongs to a different signed-in user is never shown or reused. Compared with the
+   LAST SEEN user, not with the owner of loaded data, so a change is caught even from an empty state. */
+function absenceAlertsEnsureOwner() {
+    const cur = currentUserId || null;
+    if (absenceAlertsActiveUser === cur) return;
+    if (absenceAlertsActiveUser !== undefined) resetAbsenceAlertsState();
+    absenceAlertsActiveUser = cur;
+}
+
+/* Called by adminLogout(): drop the in-memory list and the saved copy. Account isolation does NOT
+   depend on the delete finishing: every saved copy is tagged with its user id and is ignored (and
+   purged) for anyone else, and the memory is cleared synchronously right here. Returns the delete's
+   promise so the caller may wait a bounded time for it. */
+function clearAbsenceAlertsOnLogout() {
+    resetAbsenceAlertsState();
+    try {
+        const listEl = document.getElementById("absenceAlertsList");
+        if (listEl) listEl.innerHTML = "";
+        const historyEl = document.getElementById("absenceAlertsHistoryList");
+        if (historyEl) historyEl.innerHTML = "";
+    } catch (_) { /* display only */ }
+    try {
+        return Promise.resolve(RFT.remove("meta", ABSENCE_ALERTS_CACHE_KEY)).catch(err => console.warn("Could not clear cached absence alerts:", err));
+    } catch (err) {
+        console.warn("Could not clear cached absence alerts:", err);
+        return Promise.resolve();
+    }
+}
+
+/* Waits for the logout delete for at most 2 s, then lets logout continue (never throws). */
+function absenceWaitForLogoutClear(p) {
+    if (!p) return Promise.resolve();
+    return new Promise(resolve => {
+        let timer = null;
+        const done = () => { if (timer !== null) clearTimeout(timer); resolve(); };
+        if (typeof setTimeout === "function") timer = setTimeout(done, 2000);
+        Promise.resolve(p).then(done, done);
+    });
+}
+
+/* A read that can never hang the screen. Resolves {value} | {error} | {timedOut:true}.
+   The underlying promise's result is consumed ONLY here: after a timeout nothing is attached that
+   could apply it, so a late result of an abandoned read has nowhere to go. Callers apply a value
+   only in their own continuation, after re-checking run/account/attempt token. */
+function absenceBoundedRead(readFn) {
+    return new Promise(resolve => {
+        let settled = false, timer = null;
+        const done = v => { if (settled) return; settled = true; if (timer !== null) clearTimeout(timer); resolve(v); };
+        try {
+            if (typeof setTimeout === "function") timer = setTimeout(() => done({ timedOut: true }), ABSENCE_READ_TIMEOUT_MS);
+            Promise.resolve(readFn()).then(v => done({ value: v }), e => done({ error: e }));
+        } catch (e) { done({ error: e }); }
+    });
+}
+
+/* Reads the saved list for the current user (at most once per epoch). Applies nothing from a
+   timed-out, superseded or other-account attempt. Never throws. */
+async function ensureAbsenceAlertsCache(ctx) {
+    ctx = ctx || absenceNewCtx();
+    if (!ctx.userId || !absenceCtxValid(ctx)) return;
+    if (absenceAlertsCacheLoadedEpoch === ctx.epoch) return;
+    const attempt = ++absenceAlertsCacheAttemptSeq;
+    const versionAtStart = absenceAlertsVersion;
+    const r = await absenceBoundedRead(() => RFT.getMeta(ABSENCE_ALERTS_CACHE_KEY));
+    if (r.timedOut || r.error) {
+        console.warn("Could not read cached absence alerts:", r.timedOut ? "timed out" : r.error);
+        return;   // not marked as loaded: the next pass tries again
+    }
+    // abandoned (a newer attempt started), account/epoch changed, or the shown list was replaced meanwhile
+    if (attempt !== absenceAlertsCacheAttemptSeq || !absenceCtxValid(ctx) || versionAtStart !== absenceAlertsVersion) return;
+    absenceAlertsCacheLoadedEpoch = ctx.epoch;
+    const c = r.value;
+    if (!c || !Array.isArray(c.rows)) return;
+    if (c.userId === ctx.userId) {
+        // Only a copy saved for THIS signed-in user is used.
+        if (absenceAlertsServerAt === null && absenceAlerts.length === 0) {
+            absenceAlerts = c.rows;
+            absenceAlertsOwnerId = ctx.userId;
+            absenceAlertsCachedAt = (typeof c.savedAt === "number" && isFinite(c.savedAt) && c.savedAt > 0) ? c.savedAt : null;
+            absenceAlertsReceivedStamp = absenceStampShapeOk(c.received) ? c.received : null;
+            absenceAlertsVersion++;
+        }
+    } else if (absenceAlertsServerAt === null) {
+        // Another user's (or an untagged) copy: never shown. Remove it as hygiene - isolation does not rely on this.
+        Promise.resolve(RFT.remove("meta", ABSENCE_ALERTS_CACHE_KEY)).catch(err => console.warn("Could not remove another user's cached absence alerts:", err));
+    }
+}
+
+/* Not awaited by the request: the list is already applied in memory. The caller has just verified
+   (with no await in between) that its run is still current, so a request of a signed-out or
+   switched account can never create a copy. A failure here never blocks anything. */
+async function saveAbsenceAlertsCache(rows, requestedAt, ownerId, received) {
+    if (!ownerId) return;   // no known user -> nothing is saved
+    try {
+        await RFT.setMeta(ABSENCE_ALERTS_CACHE_KEY, {
+            userId: ownerId,
+            savedAt: requestedAt,   // when the server was ASKED, not when the answer arrived (display)
+            received: received || null,   // arrival stamp (proof only within the same page load)
+            rows: (rows || []).slice(0, ABSENCE_ALERTS_CACHE_MAX)
+        });
+    } catch (err) {
+        console.warn("Could not cache absence alerts:", err);
+    }
+}
+
+/* Called by pullAllFromSupabase() after the attendance table was pulled and stored. Never throws. */
+async function absenceRecordAttendancePull(stamp) {
+    if (!absenceStampShapeOk(stamp)) return;
+    try { await RFT.setMeta(ABSENCE_PULL_STAMP_KEY, stamp); }
+    catch (err) { console.warn("Could not record the attendance pull time:", err); }
+}
+
+/* Called by loadAllFromLocal() BEFORE it reads the attendance rows. Reading the stamp first means any
+   stamp seen here was written after its pull had already stored the attendance, so the rows read
+   afterwards include that pull. Never throws; unreadable = null (unproven). */
+async function absenceReadAttendancePullStamp() {
+    const r = await absenceBoundedRead(() => RFT.getMeta(ABSENCE_PULL_STAMP_KEY));
+    return (!r.timedOut && !r.error && absenceStampShapeOk(r.value)) ? r.value : null;
+}
+
+function absenceNoteAttendanceLoaded(stamp) {
+    absenceAttendancePullStamp = absenceStampShapeOk(stamp) ? stamp : null;
+}
+
+/* Streak per CURRENT local student, from the in-memory attendance cache that is
+   rebuilt from IndexedDB (and updated at once by every local attendance edit,
+   synced or not). Returns null if the shared helper is not available. */
+function computeLocalAbsenceStreaks() {
+    if (typeof RFTAbsence === "undefined" || !RFTAbsence || typeof RFTAbsence.computeAbsenceStreak !== "function") return null;
+    if (!Array.isArray(students)) return null;
+    const rowsByStudent = new Map();
+    Object.keys(attendance || {}).forEach(date => {
+        const day = attendance[date] || {};
+        Object.keys(day).forEach(sid => {
+            if (!rowsByStudent.has(sid)) rowsByStudent.set(sid, []);
+            rowsByStudent.get(sid).push({ student_id: sid, date, status: day[sid] });
+        });
+    });
+    const out = {};
+    students.forEach(st => {
+        if (!st || !st.id) return;
+        out[st.id] = RFTAbsence.computeAbsenceStreak(rowsByStudent.get(st.id) || [], st.id);
+    });
+    return out;
+}
+
+/* Pure. Combines the server alert rows with the local streaks.
+   opts.localIsNewer     - local attendance is PROVEN newer than the server list
+                           (an attendance pull started strictly after the list arrived,
+                           same page load - see absenceAlertsLocalIsNewer; NO clock
+                           comparison with the server is involved)
+   opts.pendingStudentIds- students with unsynced local attendance edits
+   Local data may hide/refresh a server alert only when it is proven newer than
+   the server list or the student has unsynced edits; otherwise the server row is
+   shown exactly as before. A student with no recorded local sessions is never
+   judged from local data.
+   A locally calculated alert is NOT created for a run that an already RESOLVED
+   server alert covers (the engine's own same-run test: the alert's last_absent_date
+   is on/after the run's start) unless local data is PROVEN newer than the list that
+   shows that resolution (opts.localIsNewer); unproven = suppressed. A later run
+   (starting after that date) is always eligible. */
+function mergeAbsenceAlerts(serverAlerts, streaks, opts) {
+    const list = Array.isArray(serverAlerts) ? serverAlerts : [];
+    if (!streaks) return list;
+    const localIsNewer = !!(opts && opts.localIsNewer);
+    const pending = (opts && opts.pendingStudentIds) || new Set();
+    const OPEN = ["pending", "informed", "not_informed"];
+    const day = v => (v == null ? null : String(v).slice(0, 10));
+    const newestFirst = (a, b) => {
+        const ca = String(a.created_at || ""), cb = String(b.created_at || "");
+        if (ca !== cb) return ca < cb ? 1 : -1;
+        return String(a.id) < String(b.id) ? 1 : -1;
+    };
+    const openByStudent = new Map();
+    const resolvedByStudent = new Map();
+    list.forEach(a => {
+        if (!a || !a.student_id) return;
+        if (a.status === "resolved") {
+            if (!resolvedByStudent.has(a.student_id)) resolvedByStudent.set(a.student_id, []);
+            resolvedByStudent.get(a.student_id).push(a);
+            return;
+        }
+        if (OPEN.indexOf(a.status) === -1) return;
+        if (!openByStudent.has(a.student_id)) openByStudent.set(a.student_id, []);
+        openByStudent.get(a.student_id).push(a);
+    });
+    const hidden = new Set();
+    const refreshed = new Map();
+    const localOnly = [];
+
+    Object.keys(streaks).forEach(sid => {
+        const s = streaks[sid];
+        if (!s || !s.recordedSessions) return;
+        const canOverride = localIsNewer || pending.has(sid);
+        const open = (openByStudent.get(sid) || []).slice().sort(newestFirst);
+
+        if (!s.thresholdReached) {
+            if (canOverride) open.forEach(a => hidden.add(a));
+            return;
+        }
+        const current = open.find(a => day(a.last_absent_date) >= s.absenceStartDate) || null;
+        if (canOverride) open.forEach(a => { if (a !== current) hidden.add(a); });
+        if (current) {
+            if (canOverride) {
+                refreshed.set(current, {
+                    absence_start_date: s.absenceStartDate,
+                    last_absent_date: s.lastAbsentDate,
+                    absent_count: s.currentAbsenceCount
+                });
+            }
+        } else if ((open.length === 0 || canOverride) &&
+                   (localIsNewer || !(resolvedByStudent.get(sid) || []).some(r =>
+                        day(r.last_absent_date) >= s.absenceStartDate))) {
+            localOnly.push({
+                id: "local-" + sid + "-" + s.absenceStartDate,
+                student_id: sid,
+                absence_start_date: s.absenceStartDate,
+                last_absent_date: s.lastAbsentDate,
+                absent_count: s.currentAbsenceCount,
+                status: "local"
+            });
+        }
+    });
+
+    localOnly.sort((a, b) =>
+        a.last_absent_date !== b.last_absent_date
+            ? (a.last_absent_date < b.last_absent_date ? 1 : -1)
+            : (a.student_id < b.student_id ? -1 : 1));
+
+    const shown = list
+        .filter(a => !hidden.has(a))
+        .map(a => refreshed.has(a) ? Object.assign({}, a, refreshed.get(a)) : a);
+    return localOnly.concat(shown);
+}
+
+/* Local half of a refresh: saved copy + pending edits, then paint. Safe to call often (renderAll does).
+   Each call has a sequence number; only the LATEST-started call may apply what it read, so slow reads
+   finishing out of order cannot overwrite newer state. Nothing here can hang: reads are bounded. */
+async function refreshAbsenceAlertsView() {
+    absenceAlertsEnsureOwner();
+    const ctx = absenceNewCtx();
+    const seq = ++absenceAlertsRefreshSeq;
+    try {
+        await ensureAbsenceAlertsCache(ctx);
+        const pend = await absenceBoundedRead(() => RFT.getPendingOutbox());
+        if (absenceCtxValid(ctx) && seq === absenceAlertsRefreshSeq && !pend.timedOut && !pend.error && Array.isArray(pend.value)) {
+            const ids = new Set();
+            for (const item of pend.value) {
+                if (item && item.table === "attendance" && item.action === "upsert" && item.record && item.record.student_id) ids.add(item.record.student_id);
+            }
+            absencePendingStudentIds = ids;
+        }
+    } catch (err) {
+        console.warn("Absence alerts local refresh failed:", err);
+    }
+    if (absenceCtxValid(ctx)) {   // a stale refresh (logout / account change) paints nothing
+        try { renderAbsenceAlerts(); } catch (err) { console.warn("Absence alerts render failed:", err); }
+    }
+}
+
+/* ---- loadAbsenceAlerts: single-flight with a coalesced rerun ----
+   - at most ONE request is ever in flight (per signed-in account);
+   - a call while a run is active joins it (returns the same promise);
+   - if that run's request was already sent, the answer may predate the reason for this call (e.g. a
+     response action), so ONE rerun is queued (a flag, not a counter): any number of calls collapse into one;
+   - a rerun starts >= ABSENCE_RERUN_MIN_GAP_MS after the previous request ended;
+   - a run belonging to another account/epoch never blocks a new run (the old one is aborted and dead). */
+function loadAbsenceAlerts() {
+    absenceAlertsEnsureOwner();
+    const ctx = absenceNewCtx();
+    const active = absenceAlertsRun;
+    if (active && absenceRunIsCurrent(active)) {
+        if (active.networkIssued) active.rerun = true;
+        return active.promise;
+    }
+    const run = { id: ++absenceAlertsRunSeq, ctx, networkIssued: false, rerun: false, cancelled: false, abort: null, promise: null };
+    absenceAlertsRun = run;
+    run.promise = absenceRunLoop(run);
+    return run.promise;
+}
+
+function absenceSleep(ms) {
+    return new Promise(resolve => { if (typeof setTimeout === "function") setTimeout(resolve, ms); else resolve(); });
+}
+
+function absenceRerunWaitMs() {
+    if (absenceAlertsLastRequestEnd === null) return 0;
+    const now = absenceMonotonicNow();
+    if (now === null) return ABSENCE_RERUN_MIN_GAP_MS;
+    return Math.max(0, ABSENCE_RERUN_MIN_GAP_MS - (now - absenceAlertsLastRequestEnd));
+}
+
+/* Never rejects. Cleanup is by RUN IDENTITY: an old run finishing cannot clear, overwrite or repaint
+   a newer run's loading state, error, list, cache or request. */
+async function absenceRunLoop(run) {
+    try {
+        for (;;) {
+            await absenceRunPass(run);
+            if (!run.rerun || !absenceRunIsCurrent(run)) break;
+            run.rerun = false; run.networkIssued = false;   // calls during the wait below join the pass that follows
+            const wait = absenceRerunWaitMs();
+            if (wait > 0) await absenceSleep(wait);
+            if (!absenceRunIsCurrent(run)) break;
+        }
+    } catch (err) {
+        console.warn("Absence alerts run failed:", err);
+    }
+    const wasCurrent = absenceRunIsCurrent(run);
+    if (absenceAlertsRun === run) absenceAlertsRun = null;
+    if (wasCurrent) {
+        try { await refreshAbsenceAlertsView(); } catch (_) { /* display only */ }
+    }
+}
+
+/* One pass: saved copy -> local refresh -> one network request -> apply. */
+async function absenceRunPass(run) {
+    const ctx = run.ctx;
+    if (!absenceRunIsCurrent(run)) return;
+    absenceAlertsLoadError = null;
+    try { renderAbsenceAlerts(); } catch (err) { console.warn("Absence alerts render failed:", err); }   // paint at once: the screen never waits on a read
+    try {
+        await ensureAbsenceAlertsCache(ctx);
+        if (!absenceRunIsCurrent(run)) return;
+        await refreshAbsenceAlertsView();   // saved copy + locally calculated alerts shown before the network answers
+        if (!absenceRunIsCurrent(run)) return;
+        if (!navigator.onLine) throw new Error("offline");
+        const requestedAt = Date.now();   // request START (not arrival)
+        const requestedFor = ctx.userId;
+        run.networkIssued = true;
+        const res = await absenceFetchAlerts(run);
+        const arrivedStamp = absenceMakeStamp();   // taken first: the moment the list arrived
+        const arrivedAt = Date.now();
+        if (res.error) throw res.error;
+        if (!absenceRunIsCurrent(run)) return;   // another account / logout / newer run: discard silently
+        absenceAlerts = res.data || [];
+        absenceAlertsServerAt = arrivedAt;
+        absenceAlertsCachedAt = requestedAt;
+        absenceAlertsReceivedStamp = arrivedStamp;
+        absenceAlertsOwnerId = requestedFor || null;
+        absenceAlertsVersion++;
+        // run is verified current just above with no await in between, so this write cannot belong to a
+        // signed-out/switched account; it is not awaited (a failing or slow cache never holds the run).
+        saveAbsenceAlertsCache(absenceAlerts, requestedAt, requestedFor, arrivedStamp);
+    } catch (err) {
+        if (absenceRunIsCurrent(run)) {
+            absenceAlertsLoadError = navigator.onLine
+                ? "Could not load absence alerts from the server."
+                : "Offline.";
+        }   // else: discarded/aborted request of a dead run - must not touch the current error state
+    } finally {
+        if (run.networkIssued && absenceRunIsCurrent(run)) absenceAlertsLastRequestEnd = absenceMonotonicNow();
+    }
+}
+
+/* The query with the SAME 15 s abort + 3 s buffer as before, but with its own AbortController so logout /
+   account change can cancel it. If the client has no abortSignal, correctness still comes from the checks
+   in absenceRunPass (a late response of a dead run is discarded). Resolves the raw {data,error} result. */
+function absenceFetchAlerts(run) {
+    let builder = supabaseClient
+        .from("absence_alerts")
+        .select("id,student_id,absence_start_date,last_absent_date,absent_count,status,notification_count,last_notified_at,confirmed_by,confirmed_at,created_at,updated_at")
+        .order("updated_at", { ascending: false });
+    let controller = null;
+    if (typeof AbortController === "function" && builder && typeof builder.abortSignal === "function") {
+        controller = new AbortController();
+        builder = builder.abortSignal(controller.signal);
+        run.abort = () => { try { controller.abort(); } catch (_) { /* best effort */ } };
+    }
+    return new Promise((resolve, reject) => {
+        let finished = false, abortTimer = null, giveUpTimer = null;
+        const finish = (fn, v) => {
+            if (finished) return;
+            finished = true;
+            if (abortTimer !== null) clearTimeout(abortTimer);
+            if (giveUpTimer !== null) clearTimeout(giveUpTimer);
+            fn(v);
+        };
+        if (typeof setTimeout === "function") {
+            abortTimer = setTimeout(() => { if (controller) { try { controller.abort(); } catch (_) { /* best effort */ } } }, ABSENCE_NETWORK_TIMEOUT_MS);
+            giveUpTimer = setTimeout(() => finish(reject, new Error("Absence alerts timed out")), ABSENCE_NETWORK_TIMEOUT_MS + ABSENCE_NETWORK_BUFFER_MS);
+        }
+        Promise.resolve(builder).then(v => finish(resolve, v), e => finish(reject, e));
+    });
 }
 
 function setAbsenceAlertsFilter(filter) {
@@ -6926,19 +7442,44 @@ function toggleAbsenceAlertsHistory() {
     renderAbsenceAlerts();
 }
 
+/* Local attendance is "proven newer" than the shown server list only when an attendance pull STARTED
+   strictly after that list ARRIVED (same page load, monotonic clock) - see the freshness note above.
+   Anything else (other page load, other tab, missing/invalid stamp) is unproven. */
+function absenceAlertsLocalIsNewer() {
+    return absenceStampStrictlyAfter(absenceAttendancePullStamp, absenceAlertsReceivedStamp);
+}
+
+function absenceAlertsNoticeHTML(hasServerList) {
+    let when = "";
+    if (absenceAlertsCachedAt) {
+        try { when = " (server list last updated " + new Date(absenceAlertsCachedAt).toLocaleString() + ")"; } catch (_) { when = ""; }
+    }
+    if (absenceAlertsServerAt !== null && !absenceAlertsLoadError) return "";
+    if (absenceAlertsIsLoading() && !absenceAlertsLoadError) return "";
+    if (hasServerList) {
+        return '<p class="small">Showing the saved copy of server alerts' + escapeHTML(when) + ', combined with attendance saved on this phone.</p>';
+    }
+    return '<p class="small">Server alerts are not available right now. Showing alerts calculated from attendance saved on this phone.</p>';
+}
+
 function renderAbsenceAlerts() {
     const listEl = document.getElementById("absenceAlertsList");
     if (!listEl) return;   // Attendance section not in this page build - defensive no-op
 
-    if (absenceAlertsLoading) {
+    const displayAlerts = mergeAbsenceAlerts(absenceAlerts, computeLocalAbsenceStreaks(), {
+        localIsNewer: absenceAlertsLocalIsNewer(),
+        pendingStudentIds: absencePendingStudentIds
+    });
+
+    if (absenceAlertsIsLoading() && displayAlerts.length === 0 && absenceAlertsServerAt === null) {
         listEl.innerHTML = '<p class="small">Loading absence alerts…</p>';
-    } else if (absenceAlertsLoadError && absenceAlerts.length === 0) {
-        listEl.innerHTML = "<p class=\"small\">" + escapeHTML(absenceAlertsLoadError) + "</p>";
+    } else if (absenceAlertsLoadError && displayAlerts.length === 0 && absenceAlerts.length === 0) {
+        listEl.innerHTML = "<p class=\"small\">" + escapeHTML(absenceAlertsLoadError) + " No active absence alerts could be calculated from attendance on this phone.</p>";
     } else {
-        const shown = filterAbsenceAlerts(absenceAlerts, absenceAlertsFilter);
-        listEl.innerHTML = shown.length
+        const shown = filterAbsenceAlerts(displayAlerts, absenceAlertsFilter);
+        listEl.innerHTML = absenceAlertsNoticeHTML(absenceAlerts.length > 0) + (shown.length
             ? shown.map(a => buildAbsenceAlertCardHTML(a, lookupStudentName(a.student_id))).join("")
-            : '<p class="small">No active absence alerts.</p>';
+            : '<p class="small">No active absence alerts.</p>');
     }
 
     const filterButtons = {
@@ -6959,7 +7500,7 @@ function renderAbsenceAlerts() {
         if (absenceAlertsHistoryVisible) {
             const historyList = document.getElementById("absenceAlertsHistoryList");
             if (historyList) {
-                const resolved = filterAbsenceAlerts(absenceAlerts, "resolved");
+                const resolved = filterAbsenceAlerts(displayAlerts, "resolved");
                 historyList.innerHTML = resolved.length
                     ? resolved.map(a => buildAbsenceAlertCardHTML(a, lookupStudentName(a.student_id), true)).join("")
                     : '<p class="small">No resolved absence episodes yet.</p>';
@@ -7021,4 +7562,4 @@ async function respondToAbsenceAlert(alertId, newStatus) {
     } finally {
         absenceAlertResponseInFlight.delete(alertId);
     }
-}
+        }
